@@ -35,6 +35,7 @@ pub(crate) fn reorder_pdf(
             page_doc.delete_pages(&to_delete);
         }
 
+        page_doc.prune_objects();
         page_doc.renumber_objects();
         page_doc.adjust_zero_pages();
         docs.push((None, page_doc));

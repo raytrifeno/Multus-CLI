@@ -2,6 +2,7 @@ use std::env;
 #[cfg(not(windows))]
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::Command;
 
 use crate::types::{PdfToolError, Result};

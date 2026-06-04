@@ -14,7 +14,7 @@ use commands::{
 use std::env;
 use std::io::{self, IsTerminal};
 use types::Result;
-use ui::menu::choose_command_with_arrows;
+use ui::tui::{ProcessingState, run_tui, show_processing_status};
 use updater::{UPDATE_REPO_REF, UPDATE_REPO_URL, VersionState, check_version_state};
 
 pub(crate) use core::image::convert_image_format;
@@ -104,14 +104,30 @@ fn execute_command_with_notice(cli: Cli) -> Result<i32> {
     result
 }
 
+fn command_label(cli: &Cli) -> &'static str {
+    match cli.command {
+        Some(Commands::Split(_)) => "split",
+        Some(Commands::Compress(_)) => "compress",
+        Some(Commands::Merge(_)) => "merge",
+        Some(Commands::Encrypt(_)) => "encrypt",
+        Some(Commands::ImagesToPdf(_)) => "images-to-pdf",
+        Some(Commands::ConvertImage(_)) => "convert-image",
+        Some(Commands::Watermark(_)) => "watermark",
+        Some(Commands::Reorder(_)) => "reorder",
+        Some(Commands::Update(_)) => "update",
+        Some(Commands::Uninstall(_)) => "uninstall",
+        None => "help",
+    }
+}
+
 fn run_interactive() -> i32 {
     ui::prompt::set_interactive_mode(true);
     let items = menu_items();
     let mut version_line = interactive_version_line();
 
     loop {
-        let selected_command = match choose_command_with_arrows(&items, &version_line) {
-            Ok(Some(command)) => command,
+        let selected_args = match run_tui(&items, version_line.clone()) {
+            Ok(Some(args)) => args,
             Ok(None) => {
                 ui::prompt::set_interactive_mode(false);
                 println!("Goodbye.");
@@ -125,7 +141,7 @@ fn run_interactive() -> i32 {
         };
         print_banner();
 
-        let cli = match parse_cli(vec![selected_command]) {
+        let cli = match parse_cli(selected_args) {
             Ok(value) => value,
             Err(code) => {
                 if code != 0 {
@@ -135,10 +151,24 @@ fn run_interactive() -> i32 {
             }
         };
 
+        let label = command_label(&cli);
+        if let Err(err) = show_processing_status(label, ProcessingState::Starting) {
+            eprintln!("Error: {err}");
+        }
+
         match execute_command(cli) {
-            Ok(_) => {}
+            Ok(_) => {
+                if let Err(err) = show_processing_status(label, ProcessingState::Complete) {
+                    eprintln!("Error: {err}");
+                }
+            }
             Err(err) if is_back_to_menu_error(&err) => {}
-            Err(err) => eprintln!("Error: {err}"),
+            Err(err) => {
+                eprintln!("Error: {err}");
+                if let Err(screen_err) = show_processing_status(label, ProcessingState::Failed) {
+                    eprintln!("Error: {screen_err}");
+                }
+            }
         }
 
         version_line = interactive_version_line();

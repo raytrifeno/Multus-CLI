@@ -116,6 +116,8 @@ pub(crate) fn merge_documents(mut docs: Vec<(Option<String>, Document)>) -> Resu
     {
         catalog.set("Outlines", Object::Reference(outline_id));
     }
+    merged.prune_objects();
+    merged.renumber_objects();
     merged.compress();
     Ok(merged)
 }

@@ -1,4 +1,4 @@
-mod common;
+pub(crate) mod common;
 mod compress;
 mod convert_image;
 mod encrypt;

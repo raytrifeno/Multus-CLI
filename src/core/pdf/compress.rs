@@ -1,7 +1,7 @@
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView, GrayImage, RgbImage};
-use lopdf::{Document, Object, SaveOptions, Stream};
+use lopdf::{Document, Object, Stream};
 use std::fs;
 use std::path::Path;
 
@@ -22,35 +22,27 @@ struct CompressionProfile {
     max_dimension: u32,
     min_pixels: u32,
     min_savings_bytes: usize,
-    zlib_level: u8,
-    max_objects_per_stream: usize,
 }
 
 fn compression_profile(level: u8) -> CompressionProfile {
     match level {
         1 => CompressionProfile {
-            jpeg_quality: 82,
-            max_dimension: 2800,
-            min_pixels: 350_000,
-            min_savings_bytes: 4096,
-            zlib_level: 6,
-            max_objects_per_stream: 100,
+            jpeg_quality: 80,
+            max_dimension: 2000,
+            min_pixels: 60_000,
+            min_savings_bytes: 512,
         },
         3 => CompressionProfile {
-            jpeg_quality: 38,
-            max_dimension: 1400,
-            min_pixels: 50_000,
-            min_savings_bytes: 1024,
-            zlib_level: 9,
-            max_objects_per_stream: 250,
+            jpeg_quality: 45,
+            max_dimension: 1100,
+            min_pixels: 10_000,
+            min_savings_bytes: 256,
         },
         _ => CompressionProfile {
-            jpeg_quality: 62,
-            max_dimension: 2000,
-            min_pixels: 120_000,
-            min_savings_bytes: 2048,
-            zlib_level: 7,
-            max_objects_per_stream: 180,
+            jpeg_quality: 65,
+            max_dimension: 1600,
+            min_pixels: 20_000,
+            min_savings_bytes: 512,
         },
     }
 }
@@ -159,7 +151,25 @@ fn decode_raw_image_stream(stream: &Stream) -> Option<(DynamicImage, bool)> {
 }
 
 fn decode_image_stream(stream: &Stream) -> Option<(DynamicImage, bool)> {
-    if stream.dict.has(b"SMask") || stream.dict.has(b"Mask") {
+    // A stencil ImageMask is 1-bit and must never become a JPEG.
+    if stream
+        .dict
+        .get(b"ImageMask")
+        .and_then(Object::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+
+    // A color-key `Mask` array depends on exact pixel values; lossy JPEG would
+    // break it. A soft `SMask` (or a stencil mask reference) is a separate
+    // object and is preserved, so the base image is safe to recompress.
+    if stream
+        .dict
+        .get(b"Mask")
+        .map(|mask| matches!(mask, Object::Array(_)))
+        .unwrap_or(false)
+    {
         return None;
     }
 
@@ -271,15 +281,12 @@ pub(crate) fn compress_pdf(
     let images_optimized = optimize_images_for_compression(&mut doc, level);
     doc.compress();
 
+    // `save_with_options` (object/xref streams) in lopdf 0.40 emits xref data
+    // that many readers reject, corrupting the output. Plain `save_to` writes a
+    // traditional, widely-compatible xref; the size win comes from image
+    // recompression plus `doc.compress()` flate-compressing the streams.
     let mut compressed_bytes = Vec::new();
-    let profile = compression_profile(level);
-    let options = SaveOptions::builder()
-        .use_object_streams(true)
-        .use_xref_streams(true)
-        .max_objects_per_stream(profile.max_objects_per_stream)
-        .compression_level(u32::from(profile.zlib_level))
-        .build();
-    doc.save_with_options(&mut compressed_bytes, options)
+    doc.save_to(&mut compressed_bytes)
         .map_err(|e| PdfToolError::new(format!("Failed to compress file: {e}")))?;
 
     let compressed_size = compressed_bytes.len() as u64;
@@ -339,5 +346,64 @@ mod tests {
         assert!(balanced.max_dimension > aggressive.max_dimension);
         assert!(light.min_pixels > balanced.min_pixels);
         assert!(balanced.min_pixels > aggressive.min_pixels);
+    }
+
+    use super::{recompress_image_stream, stream_has_filter};
+    use image::codecs::jpeg::JpegEncoder;
+    use image::{DynamicImage, RgbImage};
+    use lopdf::{Object, Stream, dictionary};
+
+    fn jpeg_image_xobject(dim: u32) -> Vec<u8> {
+        let img = DynamicImage::ImageRgb8(RgbImage::from_fn(dim, dim, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+        }));
+        let mut bytes = Vec::new();
+        JpegEncoder::new_with_quality(&mut bytes, 95)
+            .encode_image(&img)
+            .unwrap();
+        bytes
+    }
+
+    // Regression: images carrying a soft mask must still be recompressed.
+    // Previously every such image was skipped, making compression near-useless.
+    #[test]
+    fn image_with_soft_mask_is_still_recompressed() {
+        let content = jpeg_image_xobject(800);
+        let mut stream = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 800i64,
+                "Height" => 800i64,
+                "BitsPerComponent" => 8i64,
+                "ColorSpace" => "DeviceRGB",
+                "Filter" => "DCTDecode",
+                "SMask" => Object::Reference((99, 0)),
+            },
+            content,
+        );
+        assert!(recompress_image_stream(&mut stream, compression_profile(3)));
+        assert!(stream_has_filter(&stream, b"DCTDecode"));
+    }
+
+    // A 1-bit stencil ImageMask must never be turned into a JPEG.
+    #[test]
+    fn stencil_image_mask_is_left_untouched() {
+        let content = jpeg_image_xobject(800);
+        let mut stream = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 800i64,
+                "Height" => 800i64,
+                "ImageMask" => true,
+                "Filter" => "DCTDecode",
+            },
+            content,
+        );
+        assert!(!recompress_image_stream(
+            &mut stream,
+            compression_profile(3)
+        ));
     }
 }

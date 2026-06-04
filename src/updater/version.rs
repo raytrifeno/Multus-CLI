@@ -17,10 +17,8 @@ pub(super) fn parse_github_owner_repo(repo: &str) -> Option<(String, String)> {
         rest
     } else if let Some(rest) = cleaned.strip_prefix("http://github.com/") {
         rest
-    } else if let Some(rest) = cleaned.strip_prefix("git@github.com:") {
-        rest
     } else {
-        return None;
+        cleaned.strip_prefix("git@github.com:")?
     };
 
     let mut parts = path.split('/');
