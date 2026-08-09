@@ -5,8 +5,7 @@ use crate::commands::common::{
 use crate::types::Result;
 
 pub(crate) fn handle_merge(args: MergeArgs) -> Result<i32> {
-    // Paths given on the command line, and the queue the interactive screen
-    // sends through `-i`, are already in the order the user wants them merged.
+    // `-i` order, including the interactive queue's, is the order to merge in.
     let sort_naturally = args.inputs.is_empty();
     let input_values = if !args.inputs.is_empty() {
         args.inputs

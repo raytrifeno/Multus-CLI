@@ -4,11 +4,8 @@ use std::path::Path;
 
 use crate::types::{PdfToolError, Result};
 
-/// Composites an image over white and drops the alpha channel.
-///
-/// Dropping alpha without compositing leaves whatever colour sat under a
-/// transparent pixel, which for most exported PNGs is black: a logo with a
-/// transparent background comes out on a black rectangle.
+/// Composites over white before dropping alpha. Dropping it outright leaves
+/// transparent pixels at their stored colour, usually black.
 pub(crate) fn flatten_onto_white(image: &DynamicImage) -> RgbImage {
     if !image.color().has_alpha() {
         return image.to_rgb8();
@@ -78,8 +75,7 @@ mod tests {
     use super::flatten_onto_white;
     use image::{DynamicImage, RgbaImage};
 
-    // Regression: transparent pixels used to keep their stored colour (black)
-    // instead of picking up the page background.
+    // Regression: transparent pixels used to come out black.
     #[test]
     fn transparent_pixels_become_white() {
         let mut source = RgbaImage::new(2, 1);

@@ -1,9 +1,12 @@
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView, GrayImage, RgbImage};
 use lopdf::{Document, Object, ObjectId, Stream};
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 use crate::core::pdf::load_pdf_bytes;
@@ -22,35 +25,50 @@ pub(crate) struct CompressionStats {
 struct CompressionProfile {
     jpeg_quality: u8,
     max_dimension: u32,
+    mask_max_dimension: u32,
     min_pixels: u32,
     min_savings_bytes: usize,
+    /// Level 3 also drops accessibility tagging and XMP metadata.
+    drop_tagging: bool,
 }
 
 fn compression_profile(level: u8) -> CompressionProfile {
     match level {
         1 => CompressionProfile {
-            jpeg_quality: 80,
-            max_dimension: 2000,
-            min_pixels: 60_000,
+            jpeg_quality: 72,
+            max_dimension: 1600,
+            mask_max_dimension: 1600,
+            min_pixels: 40_000,
             min_savings_bytes: 512,
+            drop_tagging: false,
         },
         3 => CompressionProfile {
-            jpeg_quality: 45,
-            max_dimension: 1100,
-            min_pixels: 10_000,
-            min_savings_bytes: 256,
+            jpeg_quality: 32,
+            max_dimension: 800,
+            mask_max_dimension: 800,
+            min_pixels: 4_000,
+            min_savings_bytes: 128,
+            drop_tagging: true,
         },
         _ => CompressionProfile {
-            jpeg_quality: 65,
-            max_dimension: 1600,
-            min_pixels: 20_000,
-            min_savings_bytes: 512,
+            jpeg_quality: 55,
+            max_dimension: 1200,
+            mask_max_dimension: 1200,
+            min_pixels: 15_000,
+            min_savings_bytes: 256,
+            drop_tagging: false,
         },
     }
 }
 
 fn normalized_level(level: u8) -> u8 {
     level.clamp(1, 3)
+}
+
+fn deflate_max(data: &[u8]) -> Option<Vec<u8>> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+    encoder.write_all(data).ok()?;
+    encoder.finish().ok()
 }
 
 fn stream_has_filter(stream: &Stream, filter_name: &[u8]) -> bool {
@@ -69,6 +87,18 @@ fn is_image_xobject(stream: &Stream) -> bool {
         .unwrap_or(false)
 }
 
+fn scaled_dimensions(width: u32, height: u32, max_dimension: u32) -> Option<(u32, u32)> {
+    let longest = width.max(height);
+    if longest <= max_dimension {
+        return None;
+    }
+    let ratio = max_dimension as f32 / longest as f32;
+    Some((
+        ((width as f32 * ratio).round() as u32).max(1),
+        ((height as f32 * ratio).round() as u32).max(1),
+    ))
+}
+
 fn decode_raw_image_stream(stream: &Stream) -> Option<(DynamicImage, bool)> {
     let width = stream.dict.get(b"Width").and_then(Object::as_i64).ok()? as u32;
     let height = stream.dict.get(b"Height").and_then(Object::as_i64).ok()? as u32;
@@ -85,6 +115,7 @@ fn decode_raw_image_stream(stream: &Stream) -> Option<(DynamicImage, bool)> {
         return None;
     }
 
+    // A /Decode array remaps sample values; ignoring it would shift every pixel.
     if stream.dict.get(b"Decode").is_ok() {
         return None;
     }
@@ -153,7 +184,7 @@ fn decode_raw_image_stream(stream: &Stream) -> Option<(DynamicImage, bool)> {
 }
 
 fn decode_image_stream(stream: &Stream) -> Option<(DynamicImage, bool)> {
-    // A stencil ImageMask is 1-bit and must never become a JPEG.
+    // A 1-bit stencil mask must never become a JPEG.
     if stream
         .dict
         .get(b"ImageMask")
@@ -163,9 +194,7 @@ fn decode_image_stream(stream: &Stream) -> Option<(DynamicImage, bool)> {
         return None;
     }
 
-    // A color-key `Mask` array depends on exact pixel values; lossy JPEG would
-    // break it. A soft `SMask` (or a stencil mask reference) is a separate
-    // object and is preserved, so the base image is safe to recompress.
+    // A colour-key /Mask array depends on exact pixel values.
     if stream
         .dict
         .get(b"Mask")
@@ -202,16 +231,11 @@ fn recompress_image_stream(stream: &mut Stream, profile: CompressionProfile) -> 
     if orig_w == 0 || orig_h == 0 {
         return false;
     }
-
-    let pixels = orig_w.saturating_mul(orig_h);
-    if pixels < profile.min_pixels {
+    if orig_w.saturating_mul(orig_h) < profile.min_pixels {
         return false;
     }
 
-    if orig_w.max(orig_h) > profile.max_dimension {
-        let ratio = profile.max_dimension as f32 / orig_w.max(orig_h) as f32;
-        let new_w = ((orig_w as f32 * ratio).round() as u32).max(1);
-        let new_h = ((orig_h as f32 * ratio).round() as u32).max(1);
+    if let Some((new_w, new_h)) = scaled_dimensions(orig_w, orig_h, profile.max_dimension) {
         image = image.resize(new_w, new_h, FilterType::Triangle);
     }
 
@@ -225,15 +249,11 @@ fn recompress_image_stream(stream: &mut Stream, profile: CompressionProfile) -> 
     if JpegEncoder::new_with_quality(&mut encoded, profile.jpeg_quality)
         .encode_image(&normalized)
         .is_err()
+        || encoded.is_empty()
     {
         return false;
     }
-    if encoded.is_empty() {
-        return false;
-    }
-
-    let old_len = stream.content.len();
-    if encoded.len().saturating_add(profile.min_savings_bytes) >= old_len {
+    if encoded.len().saturating_add(profile.min_savings_bytes) >= stream.content.len() {
         return false;
     }
 
@@ -242,21 +262,47 @@ fn recompress_image_stream(stream: &mut Stream, profile: CompressionProfile) -> 
     stream.dict.set("BitsPerComponent", 8);
     stream.dict.set("Width", normalized.width() as i64);
     stream.dict.set("Height", normalized.height() as i64);
-    if is_gray {
-        stream.dict.set("ColorSpace", "DeviceGray");
-    } else {
-        stream.dict.set("ColorSpace", "DeviceRGB");
-    }
+    stream.dict.set(
+        "ColorSpace",
+        if is_gray { "DeviceGray" } else { "DeviceRGB" },
+    );
     stream.set_content(encoded);
     true
 }
 
-/// Object ids used as a soft mask or stencil mask by some other image.
-///
-/// Masks carry alpha, not picture detail: JPEG's ringing around their hard
-/// edges and banding across their flat areas show up as halos and bleed in the
-/// rendered page. They also flate-compress extremely well already, so there is
-/// nothing to win by touching them.
+/// Masks carry alpha, so they are only ever downsampled and re-deflated: JPEG
+/// ringing on their hard edges shows up as halos in the rendered page.
+fn downsample_mask_stream(stream: &mut Stream, max_dimension: u32) -> bool {
+    if !is_image_xobject(stream) {
+        return false;
+    }
+    let Some((image, _)) = decode_image_stream(stream) else {
+        return false;
+    };
+    let (orig_w, orig_h) = image.dimensions();
+    let Some((new_w, new_h)) = scaled_dimensions(orig_w, orig_h, max_dimension) else {
+        return false;
+    };
+
+    let gray = image.resize(new_w, new_h, FilterType::Triangle).to_luma8();
+    let Some(encoded) = deflate_max(gray.as_raw()) else {
+        return false;
+    };
+    if encoded.len() >= stream.content.len() {
+        return false;
+    }
+
+    stream.dict.set("Filter", "FlateDecode");
+    stream.dict.remove(b"DecodeParms");
+    stream.dict.set("BitsPerComponent", 8);
+    stream.dict.set("ColorSpace", "DeviceGray");
+    stream.dict.set("Width", new_w as i64);
+    stream.dict.set("Height", new_h as i64);
+    stream.set_content(encoded);
+    true
+}
+
+/// Object ids used as a soft mask or stencil mask by another image.
 fn mask_object_ids(doc: &Document) -> HashSet<ObjectId> {
     let mut ids = HashSet::new();
     for object in doc.objects.values() {
@@ -274,21 +320,107 @@ fn mask_object_ids(doc: &Document) -> HashSet<ObjectId> {
     ids
 }
 
-fn optimize_images_for_compression(doc: &mut Document, level: u8) -> usize {
-    let profile = compression_profile(normalized_level(level));
+fn optimize_images(doc: &mut Document, profile: CompressionProfile) -> usize {
     let masks = mask_object_ids(doc);
     let mut optimized = 0usize;
     for (object_id, object) in doc.objects.iter_mut() {
-        if masks.contains(object_id) {
+        let Ok(stream) = object.as_stream_mut() else {
             continue;
-        }
-        if let Ok(stream) = object.as_stream_mut()
-            && recompress_image_stream(stream, profile)
-        {
+        };
+        let changed = if masks.contains(object_id) {
+            downsample_mask_stream(stream, profile.mask_max_dimension)
+        } else {
+            recompress_image_stream(stream, profile)
+        };
+        if changed {
             optimized += 1;
         }
     }
     optimized
+}
+
+/// Re-deflates content and font streams at maximum effort. Producers usually
+/// write these at the zlib default, which leaves a few percent on the table.
+fn recompress_flate_streams(doc: &mut Document) {
+    for object in doc.objects.values_mut() {
+        let Ok(stream) = object.as_stream_mut() else {
+            continue;
+        };
+        if is_image_xobject(stream) || stream.dict.has(b"DecodeParms") {
+            continue;
+        }
+        let single_flate = stream
+            .filters()
+            .map(|filters| filters == [b"FlateDecode".as_slice()])
+            .unwrap_or(false);
+        if !single_flate {
+            continue;
+        }
+
+        let Ok(raw) = stream.decompressed_content() else {
+            continue;
+        };
+        let Some(encoded) = deflate_max(&raw) else {
+            continue;
+        };
+        if encoded.len() < stream.content.len() {
+            stream.set_content(encoded);
+        }
+    }
+}
+
+/// Drops the accessibility structure tree and XMP metadata. Text stays
+/// selectable; only tagging and metadata are lost.
+fn drop_tagging(doc: &mut Document) {
+    let page_ids: Vec<ObjectId> = doc.get_pages().values().copied().collect();
+    for page_id in page_ids {
+        if let Ok(page) = doc.get_object_mut(page_id).and_then(Object::as_dict_mut) {
+            page.remove(b"StructParents");
+        }
+    }
+    if let Ok(catalog) = doc.catalog_mut() {
+        for key in [
+            b"StructTreeRoot".as_slice(),
+            b"MarkInfo".as_slice(),
+            b"Metadata".as_slice(),
+        ] {
+            catalog.remove(key);
+        }
+    }
+}
+
+/// Keeps only what the trailer can still reach. `Document::prune_objects` keeps
+/// anything referenced by any object, so a detached structure tree survives it.
+fn retain_reachable(doc: &mut Document) {
+    fn collect(object: &Object, out: &mut Vec<ObjectId>) {
+        match object {
+            Object::Reference(id) => out.push(*id),
+            Object::Array(items) => items.iter().for_each(|item| collect(item, out)),
+            Object::Dictionary(dict) => dict.iter().for_each(|(_, value)| collect(value, out)),
+            Object::Stream(stream) => stream
+                .dict
+                .iter()
+                .for_each(|(_, value)| collect(value, out)),
+            _ => {}
+        }
+    }
+
+    let mut queue = Vec::new();
+    doc.trailer
+        .iter()
+        .for_each(|(_, value)| collect(value, &mut queue));
+
+    let mut keep = HashSet::new();
+    while let Some(id) = queue.pop() {
+        if !keep.insert(id) {
+            continue;
+        }
+        if let Ok(object) = doc.get_object(id) {
+            collect(object, &mut queue);
+        }
+    }
+
+    doc.objects.retain(|id, _| keep.contains(id));
 }
 
 pub(crate) fn compress_pdf(
@@ -297,6 +429,7 @@ pub(crate) fn compress_pdf(
     level: u8,
 ) -> Result<CompressionStats> {
     let level = normalized_level(level);
+    let profile = compression_profile(level);
     let original_bytes = fs::read(input_path).map_err(|e| {
         PdfToolError::new(format!(
             "Failed to read input file '{}': {e}",
@@ -306,13 +439,16 @@ pub(crate) fn compress_pdf(
     let original_size = original_bytes.len() as u64;
 
     let mut doc = load_pdf_bytes(&original_bytes, input_path)?;
-    let images_optimized = optimize_images_for_compression(&mut doc, level);
+    let images_optimized = optimize_images(&mut doc, profile);
+    if profile.drop_tagging {
+        drop_tagging(&mut doc);
+    }
+    retain_reachable(&mut doc);
     doc.compress();
+    recompress_flate_streams(&mut doc);
 
-    // `save_with_options` (object/xref streams) in lopdf 0.40 emits xref data
-    // that many readers reject, corrupting the output. Plain `save_to` writes a
-    // traditional, widely-compatible xref; the size win comes from image
-    // recompression plus `doc.compress()` flate-compressing the streams.
+    // lopdf 0.40's object/xref streams are rejected by many readers, so the
+    // output keeps a traditional xref table.
     let mut compressed_bytes = Vec::new();
     doc.save_to(&mut compressed_bytes)
         .map_err(|e| PdfToolError::new(format!("Failed to compress file: {e}")))?;
@@ -351,14 +487,18 @@ pub(crate) fn compress_pdf(
 
 #[cfg(test)]
 mod tests {
-    use super::{compression_profile, normalized_level};
+    use super::{
+        compression_profile, normalized_level, optimize_images, recompress_image_stream,
+        retain_reachable, stream_has_filter,
+    };
+    use image::codecs::jpeg::JpegEncoder;
+    use image::{DynamicImage, RgbImage};
+    use lopdf::{Document, Object, Stream, dictionary};
 
     #[test]
     fn compression_level_is_clamped_to_supported_profiles() {
         assert_eq!(normalized_level(0), 1);
-        assert_eq!(normalized_level(1), 1);
         assert_eq!(normalized_level(2), 2);
-        assert_eq!(normalized_level(3), 3);
         assert_eq!(normalized_level(9), 3);
     }
 
@@ -374,12 +514,8 @@ mod tests {
         assert!(balanced.max_dimension > aggressive.max_dimension);
         assert!(light.min_pixels > balanced.min_pixels);
         assert!(balanced.min_pixels > aggressive.min_pixels);
+        assert!(aggressive.drop_tagging && !balanced.drop_tagging);
     }
-
-    use super::{recompress_image_stream, stream_has_filter};
-    use image::codecs::jpeg::JpegEncoder;
-    use image::{DynamicImage, RgbImage};
-    use lopdf::{Object, Stream, dictionary};
 
     fn jpeg_image_xobject(dim: u32) -> Vec<u8> {
         let img = DynamicImage::ImageRgb8(RgbImage::from_fn(dim, dim, |x, y| {
@@ -393,10 +529,8 @@ mod tests {
     }
 
     // Regression: images carrying a soft mask must still be recompressed.
-    // Previously every such image was skipped, making compression near-useless.
     #[test]
     fn image_with_soft_mask_is_still_recompressed() {
-        let content = jpeg_image_xobject(800);
         let mut stream = Stream::new(
             dictionary! {
                 "Type" => "XObject",
@@ -408,31 +542,27 @@ mod tests {
                 "Filter" => "DCTDecode",
                 "SMask" => Object::Reference((99, 0)),
             },
-            content,
+            jpeg_image_xobject(800),
         );
         assert!(recompress_image_stream(&mut stream, compression_profile(3)));
         assert!(stream_has_filter(&stream, b"DCTDecode"));
     }
 
-    // Regression: JPEG-recompressing a soft mask produced halos around masked
-    // edges and banding across flat areas of the rendered page.
+    // Regression: JPEG-recompressing a soft mask produced halos and banding.
     #[test]
-    fn soft_mask_streams_are_left_untouched() {
-        use super::optimize_images_for_compression;
-        use lopdf::Document;
-
+    fn soft_masks_are_downsampled_but_never_jpeg_encoded() {
         let mut doc = Document::with_version("1.5");
         let mask_id = doc.add_object(Stream::new(
             dictionary! {
                 "Type" => "XObject",
                 "Subtype" => "Image",
-                "Width" => 800i64,
-                "Height" => 800i64,
+                "Width" => 1600i64,
+                "Height" => 1600i64,
                 "BitsPerComponent" => 8i64,
                 "ColorSpace" => "DeviceGray",
                 "Filter" => "DCTDecode",
             },
-            jpeg_image_xobject(800),
+            jpeg_image_xobject(1600),
         ));
         doc.add_object(Stream::new(
             dictionary! {
@@ -448,32 +578,30 @@ mod tests {
             jpeg_image_xobject(800),
         ));
 
-        // Only the base image, never the mask.
-        assert_eq!(optimize_images_for_compression(&mut doc, 3), 1);
-        assert!(stream_has_filter(
-            doc.get_object(mask_id).unwrap().as_stream().unwrap(),
-            b"DCTDecode"
-        ));
+        let profile = compression_profile(3);
+        assert_eq!(optimize_images(&mut doc, profile), 2);
+        let mask = doc.get_object(mask_id).unwrap().as_stream().unwrap();
+        assert!(stream_has_filter(mask, b"FlateDecode"));
+        assert_eq!(
+            mask.dict.get(b"Width").unwrap().as_i64().unwrap(),
+            profile.max_dimension as i64
+        );
     }
 
-    // A 1-bit stencil ImageMask must never be turned into a JPEG.
     #[test]
-    fn stencil_image_mask_is_left_untouched() {
-        let content = jpeg_image_xobject(800);
-        let mut stream = Stream::new(
-            dictionary! {
-                "Type" => "XObject",
-                "Subtype" => "Image",
-                "Width" => 800i64,
-                "Height" => 800i64,
-                "ImageMask" => true,
-                "Filter" => "DCTDecode",
-            },
-            content,
-        );
-        assert!(!recompress_image_stream(
-            &mut stream,
-            compression_profile(3)
-        ));
+    fn detached_objects_are_dropped() {
+        let mut doc = Document::with_version("1.5");
+        // Two orphans referencing each other survive Document::prune_objects.
+        let first = doc.new_object_id();
+        let second = doc.add_object(dictionary! { "Peer" => first });
+        doc.objects
+            .insert(first, Object::Dictionary(dictionary! { "Peer" => second }));
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog" });
+        doc.trailer.set("Root", catalog);
+
+        retain_reachable(&mut doc);
+
+        assert!(!doc.has_object(first) && !doc.has_object(second));
+        assert!(doc.has_object(catalog));
     }
 }

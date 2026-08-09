@@ -6,8 +6,7 @@ use crate::commands::common::{
 use crate::types::Result;
 
 pub(crate) fn handle_images_to_pdf(args: ImagesToPdfArgs) -> Result<i32> {
-    // Explicit `-i` order (including the order set on the interactive queue
-    // screen) is the page order the user asked for.
+    // `-i` order, including the interactive queue's, is the page order.
     let sort_naturally = args.inputs.is_empty();
     let input_values = if !args.inputs.is_empty() {
         args.inputs

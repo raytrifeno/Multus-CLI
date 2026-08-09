@@ -10,8 +10,7 @@ pub(crate) fn merge_documents(mut docs: Vec<(Option<String>, Document)>) -> Resu
         return Err(PdfToolError::new("No input files to merge."));
     }
 
-    // Page order comes from each document's page tree, not from object ids:
-    // nothing guarantees page objects are numbered in reading order.
+    // Reading order, not object-id order.
     let mut pages: Vec<(ObjectId, Object)> = Vec::new();
     let mut merged = Document::with_version("1.5");
     let pages_id = merged.new_object_id();
@@ -19,7 +18,7 @@ pub(crate) fn merge_documents(mut docs: Vec<(Option<String>, Document)>) -> Resu
     let mut max_id = pages_id.0 + 1;
 
     for (label, doc) in &mut docs {
-        // Must happen before reparenting, while the original page tree is intact.
+        // Must run before reparenting, while the old page tree is intact.
         flatten_inherited_page_attributes(doc);
         doc.renumber_objects_with(max_id);
         max_id = doc.max_id + 1;
@@ -45,7 +44,7 @@ pub(crate) fn merge_documents(mut docs: Vec<(Option<String>, Document)>) -> Resu
         }
 
         for (object_id, object) in &doc.objects {
-            // The old catalogs, page trees and outlines are replaced wholesale.
+            // Old catalogs, page trees and outlines are rebuilt below.
             match object.type_name().unwrap_or(b"") {
                 b"Catalog" | b"Pages" | b"Page" | b"Outlines" | b"Outline" => {}
                 _ => {
@@ -73,7 +72,7 @@ pub(crate) fn merge_documents(mut docs: Vec<(Option<String>, Document)>) -> Resu
             "Count" => page_count,
         }),
     );
-    // The sources' ids were copied in directly, so the allocator has to catch up.
+    // Ids were copied in directly, so the allocator has to catch up.
     merged.max_id = max_id;
     let catalog_id = merged.add_object(dictionary! {
         "Type" => "Catalog",
@@ -121,8 +120,7 @@ mod tests {
     fn document_with_pages(labels: &[&str], page_ids_descending: bool) -> Document {
         let mut doc = Document::with_version("1.5");
         let pages_id = doc.new_object_id();
-        // Reserve the ids up front so page objects can be numbered against
-        // reading order, mimicking real-world producers.
+        // Reserve ids up front so pages can be numbered against reading order.
         let mut reserved: Vec<_> = labels.iter().map(|_| doc.new_object_id()).collect();
         if page_ids_descending {
             reserved.reverse();
@@ -166,8 +164,7 @@ mod tests {
             .collect()
     }
 
-    // Regression: pages used to be ordered by object id, so a document whose
-    // page objects are numbered backwards came out reversed.
+    // Regression: pages used to be ordered by object id.
     #[test]
     fn merge_keeps_reading_order_when_page_ids_are_descending() {
         let doc = document_with_pages(&["A", "B", "C"], true);
@@ -176,8 +173,7 @@ mod tests {
         assert_eq!(page_labels(&merged), vec!["(A) Tj", "(B) Tj", "(C) Tj"]);
     }
 
-    // Regression: MediaBox declared on the /Pages node used to be dropped,
-    // leaving every merged page blank and letter-sized.
+    // Regression: an inherited MediaBox used to be dropped.
     #[test]
     fn merge_preserves_inherited_media_box() {
         let merged = merge_documents(vec![

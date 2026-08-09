@@ -15,11 +15,8 @@ use crate::types::{PdfToolError, Result};
 /// Page attributes a page may inherit from its ancestors in the page tree.
 const INHERITABLE_PAGE_KEYS: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"];
 
-/// Loads a PDF and rejects the inputs no command in this tool can rewrite safely.
-///
-/// `lopdf` happily loads a password-protected document without decrypting it, so
-/// every rewrite path then writes the still-encrypted objects back out as a
-/// broken file while reporting success. Refuse those up front instead.
+/// lopdf loads an encrypted PDF without decrypting it, so every rewrite path
+/// would write the file back out broken. Refuse it here instead.
 pub(crate) fn load_pdf_bytes(bytes: &[u8], input_path: &Path) -> Result<Document> {
     let doc = Document::load_mem(bytes).map_err(|_| {
         PdfToolError::new(format!(
@@ -57,12 +54,8 @@ fn ensure_usable(doc: &Document, input_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Copies inherited attributes onto every page dictionary.
-///
-/// Merging and reordering reparent pages under a brand new page tree, which
-/// drops whatever `Resources`/`MediaBox`/`CropBox`/`Rotate` lived on the old
-/// intermediate nodes. Without this the output is a stack of blank,
-/// wrongly-sized pages.
+/// Copies inherited attributes onto every page, so reparenting under a new page
+/// tree cannot lose them. Without this, merged pages come out blank.
 pub(crate) fn flatten_inherited_page_attributes(doc: &mut Document) {
     let page_ids: Vec<ObjectId> = doc.get_pages().values().copied().collect();
     for page_id in page_ids {
@@ -84,8 +77,7 @@ fn inherited_value(doc: &Document, page_id: ObjectId, key: &[u8]) -> Option<Obje
     }
 
     let mut parent = page.get(b"Parent").and_then(Object::as_reference).ok();
-    // Malformed files can loop through /Parent; walking a page tree needs far
-    // fewer than 64 hops.
+    // Malformed files can loop through /Parent.
     for _ in 0..64 {
         let parent_id = parent?;
         let node = doc.get_dictionary(parent_id).ok()?;
@@ -102,8 +94,7 @@ mod tests {
     use super::flatten_inherited_page_attributes;
     use lopdf::{Document, Object, dictionary};
 
-    // Regression: merging a document whose MediaBox/Resources live on the
-    // /Pages node used to produce blank, letter-sized pages.
+    // Regression: inherited attributes used to be dropped, leaving blank pages.
     #[test]
     fn inherited_attributes_are_copied_onto_pages() {
         let mut doc = Document::with_version("1.5");

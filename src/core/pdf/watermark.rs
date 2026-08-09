@@ -44,8 +44,8 @@ fn append_page_contents(doc: &mut Document, page_id: ObjectId, content: Vec<u8>)
     Ok(())
 }
 
-/// Registers `name -> resource_id` under `category` in a page's resource
-/// dictionary, whether that dictionary is inline or behind a reference.
+/// Registers `name -> resource_id` under `category`, whether the page's
+/// resource dictionary is inline or behind a reference.
 fn ensure_page_resource(
     doc: &mut Document,
     page_id: ObjectId,
@@ -84,8 +84,7 @@ fn ensure_page_resource(
     Ok(())
 }
 
-/// Page box in points, following `/Parent` for an inherited box and resolving a
-/// box stored as an indirect reference.
+/// Page box in points, following /Parent and resolving an indirect box.
 fn page_dimensions(doc: &Document, page_id: ObjectId) -> (f32, f32) {
     const DEFAULT_SIZE: (f32, f32) = (595.0, 842.0);
 
@@ -121,11 +120,9 @@ fn page_dimensions(doc: &Document, page_id: ObjectId) -> (f32, f32) {
     DEFAULT_SIZE
 }
 
-/// Font size and text width that make `text` span most of the page diagonal
-/// without running off the edge.
-///
-/// ponytail: Helvetica capital widths average ~0.68em, so the width estimate is
-/// approximate. Swap in the real AFM widths if exact placement matters.
+/// Font size and width that span most of the page diagonal without overflowing.
+/// ponytail: 0.68em is an average Helvetica cap width; use AFM widths if exact
+/// placement ever matters.
 fn fitted_watermark_metrics(text: &str, width: f32, height: f32) -> (f32, f32) {
     const AVERAGE_GLYPH_WIDTH: f32 = 0.68;
 
@@ -268,8 +265,8 @@ fn escape_xml_text(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-/// The watermark itself: the same VML WordArt shape Word writes, so the text
-/// sits diagonally behind the page content instead of reading as a page header.
+/// The same VML WordArt shape Word writes, so it reads as a watermark rather
+/// than a header line.
 fn build_docx_watermark_paragraph(text: &str) -> String {
     let escaped = escape_xml_text(text);
     format!(
@@ -284,8 +281,7 @@ fn build_docx_watermark_header_xml(paragraph: &str) -> String {
     )
 }
 
-/// Adds the watermark to a header part that already exists, keeping whatever
-/// the document already showed there.
+/// Adds the watermark to an existing header part, keeping its content.
 fn append_paragraph_to_header(header_xml: &mut String, paragraph: &str) -> Result<()> {
     for (prefix, namespace) in [("v", DOCX_VML_NS), ("o", DOCX_OFFICE_NS)] {
         if header_xml.contains(&format!(r#"xmlns:{prefix}=""#)) {
@@ -512,8 +508,7 @@ fn apply_docx_watermark(input_path: &Path, output_path: &Path, watermark_text: &
 
     let paragraph = build_docx_watermark_paragraph(watermark_text);
     match existing_default_header_part(&document_xml, &rels_xml) {
-        // Reuse the header already on the page; replacing it would drop
-        // whatever the document put there.
+        // Reuse the existing header; replacing it would drop its content.
         Some(part) => {
             let mut header_xml = read_xml_entry(&entries, &part)?;
             append_paragraph_to_header(&mut header_xml, &paragraph)?;

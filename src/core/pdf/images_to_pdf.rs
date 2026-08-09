@@ -4,16 +4,11 @@ use std::path::{Path, PathBuf};
 use crate::core::image::flatten_onto_white;
 use crate::types::{PdfToolError, Result};
 
-/// Longest page edge, in points. A 4000px photo mapped 1px-to-1pt would
-/// otherwise become a 55-inch page.
+/// Longest page edge in points; keeps a 4000px photo off a 55-inch page.
 const MAX_PAGE_EDGE: f32 = 842.0;
 
-/// Builds the image XObject for `image_path`.
-///
-/// `lopdf::xobject::image` drops the alpha channel without compositing, so
-/// anything transparent lands on black. Decode those ourselves and flatten
-/// onto white; everything else (notably JPEG, which is embedded as-is) goes
-/// through lopdf untouched.
+/// `lopdf::xobject::image` drops alpha without compositing, so transparent
+/// pixels land on black. Flatten those here; everything else goes to lopdf.
 fn image_xobject(image_path: &Path) -> Result<Stream> {
     let read_error = |e: &dyn std::fmt::Display| {
         PdfToolError::new(format!(
@@ -44,8 +39,7 @@ fn image_xobject(image_path: &Path) -> Result<Stream> {
     Ok(stream)
 }
 
-/// Page size in points for an image of `width` x `height` pixels: its natural
-/// 72 dpi size, scaled down to fit a page if that would be oversized.
+/// Natural 72 dpi size, scaled down only if that would be oversized.
 fn page_size(width: i64, height: i64) -> (f32, f32) {
     let (width, height) = (width.max(1) as f32, height.max(1) as f32);
     let scale = (MAX_PAGE_EDGE / width.max(height)).min(1.0);
