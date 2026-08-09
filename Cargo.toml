@@ -16,5 +16,5 @@ flate2 = "1"
 image = { version = "0.25", default-features = true, features = ["jpeg", "png", "bmp", "gif", "tiff"] }
 lopdf = { version = "0.40", features = ["embed_image"] }
 ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
-ureq = { version = "2.10", default-features = true }
+ureq = { version = "3.3", default-features = true }
 zip = { version = "2", default-features = false, features = ["deflate"] }
