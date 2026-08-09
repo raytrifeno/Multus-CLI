@@ -1,8 +1,8 @@
-use lopdf::Document;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::Path;
 
+use crate::core::pdf::load_pdf_bytes;
 use crate::types::{PdfToolError, Result};
 
 pub(crate) fn split_pdf(
@@ -22,12 +22,7 @@ pub(crate) fn split_pdf(
             continue;
         }
 
-        let mut doc = Document::load_mem(input_pdf_bytes).map_err(|_| {
-            PdfToolError::new(format!(
-                "Failed to read document: '{}'",
-                input_path.display()
-            ))
-        })?;
+        let mut doc = load_pdf_bytes(input_pdf_bytes, input_path)?;
         let selected: HashSet<u32> = group.iter().copied().collect();
 
         let existing_pages = doc.get_pages();

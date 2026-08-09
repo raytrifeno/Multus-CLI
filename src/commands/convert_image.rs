@@ -19,6 +19,7 @@ fn normalize_target_image_format(value: &str) -> Result<&'static str> {
 }
 
 pub(crate) fn handle_convert_image(args: ConvertImageArgs) -> Result<i32> {
+    let sort_naturally = args.inputs.is_empty();
     let input_values = if !args.inputs.is_empty() {
         args.inputs
     } else {
@@ -29,7 +30,9 @@ pub(crate) fn handle_convert_image(args: ConvertImageArgs) -> Result<i32> {
     };
 
     let mut input_paths = resolve_input_paths(&input_values)?;
-    sort_paths_naturally(&mut input_paths);
+    if sort_naturally {
+        sort_paths_naturally(&mut input_paths);
+    }
     ensure_non_empty_inputs(&input_paths, "No image files were provided.")?;
     for path in &input_paths {
         ensure_supported_image_input(path)?;

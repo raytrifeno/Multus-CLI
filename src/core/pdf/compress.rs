@@ -1,10 +1,12 @@
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView, GrayImage, RgbImage};
-use lopdf::{Document, Object, Stream};
+use lopdf::{Document, Object, ObjectId, Stream};
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
+use crate::core::pdf::load_pdf_bytes;
 use crate::types::{PdfToolError, Result};
 
 #[derive(Debug, Clone, Copy)]
@@ -249,10 +251,37 @@ fn recompress_image_stream(stream: &mut Stream, profile: CompressionProfile) -> 
     true
 }
 
+/// Object ids used as a soft mask or stencil mask by some other image.
+///
+/// Masks carry alpha, not picture detail: JPEG's ringing around their hard
+/// edges and banding across their flat areas show up as halos and bleed in the
+/// rendered page. They also flate-compress extremely well already, so there is
+/// nothing to win by touching them.
+fn mask_object_ids(doc: &Document) -> HashSet<ObjectId> {
+    let mut ids = HashSet::new();
+    for object in doc.objects.values() {
+        let dict = match object {
+            Object::Stream(stream) => &stream.dict,
+            Object::Dictionary(dict) => dict,
+            _ => continue,
+        };
+        for key in [b"SMask".as_slice(), b"Mask".as_slice()] {
+            if let Ok(Object::Reference(id)) = dict.get(key) {
+                ids.insert(*id);
+            }
+        }
+    }
+    ids
+}
+
 fn optimize_images_for_compression(doc: &mut Document, level: u8) -> usize {
     let profile = compression_profile(normalized_level(level));
+    let masks = mask_object_ids(doc);
     let mut optimized = 0usize;
-    for object in doc.objects.values_mut() {
+    for (object_id, object) in doc.objects.iter_mut() {
+        if masks.contains(object_id) {
+            continue;
+        }
         if let Ok(stream) = object.as_stream_mut()
             && recompress_image_stream(stream, profile)
         {
@@ -276,8 +305,7 @@ pub(crate) fn compress_pdf(
     })?;
     let original_size = original_bytes.len() as u64;
 
-    let mut doc = Document::load_mem(&original_bytes)
-        .map_err(|e| PdfToolError::new(format!("Failed to compress file: {e}")))?;
+    let mut doc = load_pdf_bytes(&original_bytes, input_path)?;
     let images_optimized = optimize_images_for_compression(&mut doc, level);
     doc.compress();
 
@@ -384,6 +412,48 @@ mod tests {
         );
         assert!(recompress_image_stream(&mut stream, compression_profile(3)));
         assert!(stream_has_filter(&stream, b"DCTDecode"));
+    }
+
+    // Regression: JPEG-recompressing a soft mask produced halos around masked
+    // edges and banding across flat areas of the rendered page.
+    #[test]
+    fn soft_mask_streams_are_left_untouched() {
+        use super::optimize_images_for_compression;
+        use lopdf::Document;
+
+        let mut doc = Document::with_version("1.5");
+        let mask_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 800i64,
+                "Height" => 800i64,
+                "BitsPerComponent" => 8i64,
+                "ColorSpace" => "DeviceGray",
+                "Filter" => "DCTDecode",
+            },
+            jpeg_image_xobject(800),
+        ));
+        doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 800i64,
+                "Height" => 800i64,
+                "BitsPerComponent" => 8i64,
+                "ColorSpace" => "DeviceRGB",
+                "Filter" => "DCTDecode",
+                "SMask" => Object::Reference(mask_id),
+            },
+            jpeg_image_xobject(800),
+        ));
+
+        // Only the base image, never the mask.
+        assert_eq!(optimize_images_for_compression(&mut doc, 3), 1);
+        assert!(stream_has_filter(
+            doc.get_object(mask_id).unwrap().as_stream().unwrap(),
+            b"DCTDecode"
+        ));
     }
 
     // A 1-bit stencil ImageMask must never be turned into a JPEG.

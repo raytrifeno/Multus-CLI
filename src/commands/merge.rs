@@ -5,6 +5,9 @@ use crate::commands::common::{
 use crate::types::Result;
 
 pub(crate) fn handle_merge(args: MergeArgs) -> Result<i32> {
+    // Paths given on the command line, and the queue the interactive screen
+    // sends through `-i`, are already in the order the user wants them merged.
+    let sort_naturally = args.inputs.is_empty();
     let input_values = if !args.inputs.is_empty() {
         args.inputs
     } else {
@@ -15,7 +18,9 @@ pub(crate) fn handle_merge(args: MergeArgs) -> Result<i32> {
     };
 
     let mut input_paths = resolve_input_paths(&input_values)?;
-    sort_paths_naturally(&mut input_paths);
+    if sort_naturally {
+        sort_paths_naturally(&mut input_paths);
+    }
     for path in &input_paths {
         ensure_pdf_input(path)?;
     }

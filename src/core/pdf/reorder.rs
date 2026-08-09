@@ -1,8 +1,8 @@
-use lopdf::Document;
 use std::path::Path;
 
 use crate::core::page::{build_reordered_sequence, parse_page_order};
 use crate::core::path::open_pdf;
+use crate::core::pdf::load_pdf_bytes;
 use crate::core::pdf::merge::merge_documents;
 use crate::types::{PdfToolError, Result};
 
@@ -14,12 +14,7 @@ pub(crate) fn reorder_pdf(
     let (pdf_bytes, total_pages) = open_pdf(input_path)?;
     let requested_order = parse_page_order(page_order_expr)?;
     let final_order = build_reordered_sequence(&requested_order, total_pages)?;
-    let base_doc = Document::load_mem(&pdf_bytes).map_err(|_| {
-        PdfToolError::new(format!(
-            "Failed to read document: '{}'",
-            input_path.display()
-        ))
-    })?;
+    let base_doc = load_pdf_bytes(&pdf_bytes, input_path)?;
 
     let mut docs = Vec::with_capacity(final_order.len());
     for page in final_order {

@@ -1,5 +1,4 @@
 use directories::BaseDirs;
-use lopdf::Document;
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -140,17 +139,8 @@ pub(crate) fn open_pdf(input_path: &Path) -> Result<(Vec<u8>, usize)> {
         }
     })?;
 
-    let document = Document::load_mem(&bytes).map_err(|_| {
-        PdfToolError::new(format!(
-            "Failed to read document: '{}'",
-            input_path.display()
-        ))
-    })?;
-    let total_pages = document.get_pages().len();
-    if total_pages < 1 {
-        return Err(PdfToolError::new("Input has no pages."));
-    }
-    Ok((bytes, total_pages))
+    let document = crate::core::pdf::load_pdf_bytes(&bytes, input_path)?;
+    Ok((bytes, document.get_pages().len()))
 }
 
 fn absolute_path_for_compare(path: &Path) -> Result<PathBuf> {

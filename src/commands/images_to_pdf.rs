@@ -6,6 +6,9 @@ use crate::commands::common::{
 use crate::types::Result;
 
 pub(crate) fn handle_images_to_pdf(args: ImagesToPdfArgs) -> Result<i32> {
+    // Explicit `-i` order (including the order set on the interactive queue
+    // screen) is the page order the user asked for.
+    let sort_naturally = args.inputs.is_empty();
     let input_values = if !args.inputs.is_empty() {
         args.inputs
     } else {
@@ -16,7 +19,9 @@ pub(crate) fn handle_images_to_pdf(args: ImagesToPdfArgs) -> Result<i32> {
     };
 
     let mut input_paths = resolve_input_paths(&input_values)?;
-    sort_paths_naturally(&mut input_paths);
+    if sort_naturally {
+        sort_paths_naturally(&mut input_paths);
+    }
     ensure_non_empty_inputs(&input_paths, "No image files were provided.")?;
     for path in &input_paths {
         ensure_supported_image_input(path)?;

@@ -8,6 +8,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::core::path::{has_docx_extension, has_pdf_extension};
+use crate::core::pdf::load_pdf_file;
 use crate::types::{PdfToolError, Result};
 
 const DOCX_REL_TYPE_HEADER: &str =
@@ -15,6 +16,12 @@ const DOCX_REL_TYPE_HEADER: &str =
 const DOCX_REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const DOCX_HEADER_CONTENT_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml";
+const DOCX_VML_NS: &str = "urn:schemas-microsoft-com:vml";
+const DOCX_OFFICE_NS: &str = "urn:schemas-microsoft-com:office:office";
+const DOCX_WATERMARK_TARGET: &str = "header_watermark.xml";
+const DOCX_WATERMARK_PART: &str = "/word/header_watermark.xml";
+/// Word's stock WordArt-arch shape definition; `v:shape` below refers to it.
+const DOCX_VML_SHAPETYPE: &str = r#"<v:shapetype id="_x0000_t136" coordsize="21600,21600" o:spt="136" adj="10800" path="m@7,l@8,m@5,21600l@6,21600e"><v:formulas><v:f eqn="sum #0 0 10800"/><v:f eqn="prod #0 2 1"/><v:f eqn="sum 21600 0 @1"/><v:f eqn="sum 0 0 @2"/><v:f eqn="sum 21600 0 @3"/><v:f eqn="if @0 @3 0"/><v:f eqn="if @0 21600 @1"/><v:f eqn="if @0 0 @2"/><v:f eqn="if @0 @4 21600"/><v:f eqn="mid @5 @6"/><v:f eqn="mid @8 @5"/><v:f eqn="mid @7 @8"/><v:f eqn="mid @6 @7"/><v:f eqn="sum @6 0 @5"/></v:formulas><v:path textpathok="t" o:connecttype="custom" o:connectlocs="@9,0;@10,10800;@11,21600;@12,10800" o:connectangles="270,180,90,0"/><v:textpath on="t" fitshape="t"/></v:shapetype>"#;
 
 fn append_page_contents(doc: &mut Document, page_id: ObjectId, content: Vec<u8>) -> Result<()> {
     let page = doc
@@ -37,109 +44,129 @@ fn append_page_contents(doc: &mut Document, page_id: ObjectId, content: Vec<u8>)
     Ok(())
 }
 
-fn ensure_font_in_page_resources(
+/// Registers `name -> resource_id` under `category` in a page's resource
+/// dictionary, whether that dictionary is inline or behind a reference.
+fn ensure_page_resource(
     doc: &mut Document,
     page_id: ObjectId,
-    font_name: &str,
-    font_id: ObjectId,
+    category: &str,
+    name: &str,
+    resource_id: ObjectId,
 ) -> Result<()> {
-    let font_ref_id = {
-        let resources_obj = doc
+    let category_ref_id = {
+        let resources = doc
             .get_or_create_resources(page_id)
-            .map_err(|e| PdfToolError::new(format!("Failed to get page resources: {e}")))?;
-        let resources = resources_obj
+            .map_err(|e| PdfToolError::new(format!("Failed to get page resources: {e}")))?
             .as_dict_mut()
             .map_err(|e| PdfToolError::new(format!("Invalid resources dictionary: {e}")))?;
 
-        if !resources.has(b"Font") {
-            resources.set("Font", Dictionary::new());
+        if !resources.has(category.as_bytes()) {
+            resources.set(category, Dictionary::new());
         }
-
-        let fonts_obj = resources
-            .get_mut(b"Font")
-            .map_err(|e| PdfToolError::new(format!("Failed to get font resources: {e}")))?;
-        if let Object::Reference(id) = fonts_obj {
-            Some(*id)
-        } else {
-            None
+        match resources.get(category.as_bytes()) {
+            Ok(Object::Reference(id)) => Some(*id),
+            _ => None,
         }
     };
 
-    if let Some(font_dict_id) = font_ref_id {
-        let fonts = doc
-            .get_object_mut(font_dict_id)
-            .and_then(Object::as_dict_mut)
-            .map_err(|e| PdfToolError::new(format!("Invalid font dictionary reference: {e}")))?;
-        fonts.set(font_name, Object::Reference(font_id));
+    let target = if let Some(id) = category_ref_id {
+        doc.get_object_mut(id).and_then(Object::as_dict_mut)
     } else {
-        let resources_obj = doc
-            .get_or_create_resources(page_id)
-            .map_err(|e| PdfToolError::new(format!("Failed to get page resources: {e}")))?;
-        let resources = resources_obj
-            .as_dict_mut()
-            .map_err(|e| PdfToolError::new(format!("Invalid resources dictionary: {e}")))?;
-        let fonts = resources
-            .get_mut(b"Font")
+        doc.get_or_create_resources(page_id)
             .and_then(Object::as_dict_mut)
-            .map_err(|e| PdfToolError::new(format!("Invalid font dictionary: {e}")))?;
-        fonts.set(font_name, Object::Reference(font_id));
-    }
+            .and_then(|resources| resources.get_mut(category.as_bytes()))
+            .and_then(Object::as_dict_mut)
+    };
 
+    target
+        .map_err(|e| PdfToolError::new(format!("Invalid {category} resource dictionary: {e}")))?
+        .set(name, Object::Reference(resource_id));
     Ok(())
 }
 
+/// Page box in points, following `/Parent` for an inherited box and resolving a
+/// box stored as an indirect reference.
 fn page_dimensions(doc: &Document, page_id: ObjectId) -> (f32, f32) {
-    let default_size = (595.0f32, 842.0f32);
-    let Ok(page) = doc.get_dictionary(page_id) else {
-        return default_size;
-    };
-    let Ok(media_box) = page.get(b"MediaBox").and_then(Object::as_array) else {
-        return default_size;
-    };
-    if media_box.len() != 4 {
-        return default_size;
+    const DEFAULT_SIZE: (f32, f32) = (595.0, 842.0);
+
+    let mut node = Some(page_id);
+    for _ in 0..64 {
+        let Some(node_id) = node else { break };
+        let Ok(dictionary) = doc.get_dictionary(node_id) else {
+            break;
+        };
+        if let Ok(value) = dictionary.get(b"MediaBox") {
+            let resolved = match value {
+                Object::Reference(id) => doc.get_object(*id).ok(),
+                other => Some(other),
+            };
+            if let Some(media_box) = resolved.and_then(|value| value.as_array().ok())
+                && media_box.len() == 4
+            {
+                let x0 = media_box[0].as_float().unwrap_or(0.0);
+                let y0 = media_box[1].as_float().unwrap_or(0.0);
+                let x1 = media_box[2].as_float().unwrap_or(DEFAULT_SIZE.0);
+                let y1 = media_box[3].as_float().unwrap_or(DEFAULT_SIZE.1);
+                let width = (x1 - x0).abs();
+                let height = (y1 - y0).abs();
+                if width > 1.0 && height > 1.0 {
+                    return (width, height);
+                }
+            }
+            break;
+        }
+        node = dictionary.get(b"Parent").and_then(Object::as_reference).ok();
     }
 
-    let x0 = media_box[0].as_float().unwrap_or(0.0);
-    let y0 = media_box[1].as_float().unwrap_or(0.0);
-    let x1 = media_box[2].as_float().unwrap_or(default_size.0);
-    let y1 = media_box[3].as_float().unwrap_or(default_size.1);
+    DEFAULT_SIZE
+}
 
-    let width = (x1 - x0).abs();
-    let height = (y1 - y0).abs();
-    if width > 1.0 && height > 1.0 {
-        (width, height)
-    } else {
-        default_size
-    }
+/// Font size and text width that make `text` span most of the page diagonal
+/// without running off the edge.
+///
+/// ponytail: Helvetica capital widths average ~0.68em, so the width estimate is
+/// approximate. Swap in the real AFM widths if exact placement matters.
+fn fitted_watermark_metrics(text: &str, width: f32, height: f32) -> (f32, f32) {
+    const AVERAGE_GLYPH_WIDTH: f32 = 0.68;
+
+    let char_count = text.chars().count().max(1) as f32;
+    let diagonal = (width * width + height * height).sqrt();
+    let font_size = (diagonal * 0.8 / (char_count * AVERAGE_GLYPH_WIDTH)).clamp(8.0, 200.0);
+    (font_size, font_size * AVERAGE_GLYPH_WIDTH * char_count)
 }
 
 fn apply_pdf_watermark(input_path: &Path, output_path: &Path, watermark_text: &str) -> Result<()> {
-    let mut doc = Document::load(input_path)
-        .map_err(|e| PdfToolError::new(format!("Failed to read document: {e}")))?;
+    let mut doc = load_pdf_file(input_path)?;
     let font_id = doc.add_object(dictionary! {
         "Type" => "Font",
         "Subtype" => "Type1",
         "BaseFont" => "Helvetica",
+        "Encoding" => "WinAnsiEncoding",
+    });
+    // Without a fill alpha the stamp paints over the text underneath.
+    let alpha_id = doc.add_object(dictionary! {
+        "Type" => "ExtGState",
+        "ca" => 0.28,
+        "CA" => 0.28,
     });
 
     let pages = doc.get_pages();
     for (_, page_id) in pages {
-        ensure_font_in_page_resources(&mut doc, page_id, "FWM", font_id)?;
+        ensure_page_resource(&mut doc, page_id, "Font", "FWM", font_id)?;
+        ensure_page_resource(&mut doc, page_id, "ExtGState", "GSWM", alpha_id)?;
 
         let (width, height) = page_dimensions(&doc, page_id);
-        let angle = 35.0f32.to_radians();
+        let angle = (height / width).atan();
         let cos = angle.cos();
         let sin = angle.sin();
-
-        let font_size = (width.min(height) * 0.12).clamp(28.0, 96.0);
-        let x = width * 0.18;
-        let y = height * 0.45;
+        let (font_size, text_width) = fitted_watermark_metrics(watermark_text, width, height);
 
         let content = Content {
             operations: vec![
                 Operation::new("q", vec![]),
-                Operation::new("g", vec![0.85.into()]),
+                Operation::new("gs", vec!["GSWM".into()]),
+                Operation::new("g", vec![0.45.into()]),
+                // Rotate about the page centre, then draw the text centred on it.
                 Operation::new(
                     "cm",
                     vec![
@@ -147,13 +174,16 @@ fn apply_pdf_watermark(input_path: &Path, output_path: &Path, watermark_text: &s
                         sin.into(),
                         (-sin).into(),
                         cos.into(),
-                        x.into(),
-                        y.into(),
+                        (width / 2.0).into(),
+                        (height / 2.0).into(),
                     ],
                 ),
                 Operation::new("BT", vec![]),
                 Operation::new("Tf", vec!["FWM".into(), font_size.into()]),
-                Operation::new("Td", vec![0.into(), 0.into()]),
+                Operation::new(
+                    "Td",
+                    vec![(-text_width / 2.0).into(), (-font_size * 0.35).into()],
+                ),
                 Operation::new("Tj", vec![Object::string_literal(watermark_text)]),
                 Operation::new("ET", vec![]),
                 Operation::new("Q", vec![]),
@@ -238,27 +268,49 @@ fn escape_xml_text(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-fn build_docx_watermark_header_xml(text: &str) -> String {
+/// The watermark itself: the same VML WordArt shape Word writes, so the text
+/// sits diagonally behind the page content instead of reading as a page header.
+fn build_docx_watermark_paragraph(text: &str) -> String {
     let escaped = escape_xml_text(text);
     format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-  <w:p>
-    <w:pPr>
-      <w:jc w:val="center"/>
-    </w:pPr>
-    <w:r>
-      <w:rPr>
-        <w:color w:val="CFCFCF"/>
-        <w:sz w:val="96"/>
-        <w:szCs w:val="96"/>
-        <w:b/>
-      </w:rPr>
-      <w:t>{escaped}</w:t>
-    </w:r>
-  </w:p>
-</w:hdr>"#
+        r##"<w:p><w:r><w:pict>{DOCX_VML_SHAPETYPE}<v:shape id="MultusWatermark" type="#_x0000_t136" style="position:absolute;margin-left:0;margin-top:0;width:460pt;height:115pt;rotation:315;z-index:-251658752;mso-position-horizontal:center;mso-position-horizontal-relative:margin;mso-position-vertical:center;mso-position-vertical-relative:margin" fillcolor="#c8c8c8" stroked="f"><v:fill opacity=".5"/><v:textpath style="font-family:&quot;Calibri&quot;;font-size:1pt" string="{escaped}"/></v:shape></w:pict></w:r></w:p>"##
     )
+}
+
+fn build_docx_watermark_header_xml(paragraph: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:v="{DOCX_VML_NS}" xmlns:o="{DOCX_OFFICE_NS}">{paragraph}</w:hdr>"#
+    )
+}
+
+/// Adds the watermark to a header part that already exists, keeping whatever
+/// the document already showed there.
+fn append_paragraph_to_header(header_xml: &mut String, paragraph: &str) -> Result<()> {
+    for (prefix, namespace) in [("v", DOCX_VML_NS), ("o", DOCX_OFFICE_NS)] {
+        if header_xml.contains(&format!(r#"xmlns:{prefix}=""#)) {
+            continue;
+        }
+        let Some(start) = header_xml.find("<w:hdr") else {
+            return Err(PdfToolError::new(
+                "Invalid header part: missing <w:hdr> root.",
+            ));
+        };
+        let Some(end_rel) = header_xml[start..].find('>') else {
+            return Err(PdfToolError::new(
+                "Invalid header part: malformed <w:hdr> root.",
+            ));
+        };
+        header_xml.insert_str(start + end_rel, &format!(r#" xmlns:{prefix}="{namespace}""#));
+    }
+
+    let Some(pos) = header_xml.rfind("</w:hdr>") else {
+        return Err(PdfToolError::new(
+            "Invalid header part: missing </w:hdr>.",
+        ));
+    };
+    header_xml.insert_str(pos, paragraph);
+    Ok(())
 }
 
 fn ensure_docx_content_type_override(
@@ -420,36 +472,73 @@ fn upsert_docx_default_header_reference(document_xml: &mut String, rel_id: &str)
     ))
 }
 
+/// Header part the document already shows on every page, if any.
+fn existing_default_header_part(document_xml: &str, rels_xml: &str) -> Option<String> {
+    let mut cursor = 0usize;
+    let rel_id = loop {
+        let start = cursor + document_xml[cursor..].find("<w:headerReference")?;
+        let end = start + document_xml[start..].find("/>")? + 2;
+        let tag = &document_xml[start..end];
+        if tag.contains(r#"w:type="default""#)
+            && let Some(id) = extract_xml_attr(tag, "r:id")
+        {
+            break id;
+        }
+        cursor = end;
+    };
+
+    let mut cursor = 0usize;
+    while let Some(offset) = rels_xml[cursor..].find("<Relationship") {
+        let start = cursor + offset;
+        let end = start + rels_xml[start..].find('>')? + 1;
+        let tag = &rels_xml[start..end];
+        if extract_xml_attr(tag, "Id").as_deref() == Some(rel_id.as_str())
+            && tag.contains(DOCX_REL_TYPE_HEADER)
+        {
+            return extract_xml_attr(tag, "Target").map(|target| format!("word/{target}"));
+        }
+        cursor = end;
+    }
+    None
+}
+
 fn apply_docx_watermark(input_path: &Path, output_path: &Path, watermark_text: &str) -> Result<()> {
     let mut entries = read_zip_entries(input_path)?;
 
     let mut content_types_xml = read_xml_entry(&entries, "[Content_Types].xml")?;
     let mut rels_xml = read_xml_entry(&entries, "word/_rels/document.xml.rels")?;
     let mut document_xml = read_xml_entry(&entries, "word/document.xml")?;
-
-    let header_target = "header_watermark.xml";
-    let header_part_name = "/word/header_watermark.xml";
-    let rel_id = ensure_docx_header_relationship(&mut rels_xml, header_target)?;
-    ensure_docx_content_type_override(&mut content_types_xml, header_part_name)?;
     ensure_docx_relationship_namespace(&mut document_xml)?;
-    upsert_docx_default_header_reference(&mut document_xml, &rel_id)?;
 
-    let header_xml = build_docx_watermark_header_xml(watermark_text);
+    let paragraph = build_docx_watermark_paragraph(watermark_text);
+    match existing_default_header_part(&document_xml, &rels_xml) {
+        // Reuse the header already on the page; replacing it would drop
+        // whatever the document put there.
+        Some(part) => {
+            let mut header_xml = read_xml_entry(&entries, &part)?;
+            append_paragraph_to_header(&mut header_xml, &paragraph)?;
+            entries.insert(part, header_xml.into_bytes());
+        }
+        None => {
+            let rel_id = ensure_docx_header_relationship(&mut rels_xml, DOCX_WATERMARK_TARGET)?;
+            ensure_docx_content_type_override(&mut content_types_xml, DOCX_WATERMARK_PART)?;
+            upsert_docx_default_header_reference(&mut document_xml, &rel_id)?;
+            entries.insert(
+                format!("word/{DOCX_WATERMARK_TARGET}"),
+                build_docx_watermark_header_xml(&paragraph).into_bytes(),
+            );
+            entries.insert(
+                "[Content_Types].xml".to_string(),
+                content_types_xml.into_bytes(),
+            );
+            entries.insert(
+                "word/_rels/document.xml.rels".to_string(),
+                rels_xml.into_bytes(),
+            );
+        }
+    }
 
-    entries.insert(
-        "[Content_Types].xml".to_string(),
-        content_types_xml.into_bytes(),
-    );
-    entries.insert(
-        "word/_rels/document.xml.rels".to_string(),
-        rels_xml.into_bytes(),
-    );
     entries.insert("word/document.xml".to_string(), document_xml.into_bytes());
-    entries.insert(
-        "word/header_watermark.xml".to_string(),
-        header_xml.into_bytes(),
-    );
-
     write_zip_entries(output_path, &entries)?;
     Ok(())
 }
