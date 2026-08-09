@@ -110,11 +110,12 @@ fn fetch_remote_version(repo: &str, branch: &str) -> Result<String> {
     })?;
 
     let url = format!("https://raw.githubusercontent.com/{owner}/{name}/{branch}/Cargo.toml");
-    let response = ureq::get(&url)
+    let mut response = ureq::get(&url)
         .call()
         .map_err(|e| PdfToolError::new(format!("Failed to fetch remote version: {e}")))?;
     let body = response
-        .into_string()
+        .body_mut()
+        .read_to_string()
         .map_err(|e| PdfToolError::new(format!("Failed to read remote metadata: {e}")))?;
 
     extract_version_from_cargo_toml(&body)

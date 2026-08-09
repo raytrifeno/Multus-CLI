@@ -160,7 +160,11 @@ mod tests {
     fn page_labels(doc: &Document) -> Vec<String> {
         doc.get_pages()
             .values()
-            .map(|page_id| String::from_utf8_lossy(&doc.get_page_content(*page_id).unwrap()).into())
+            .map(|page_id| {
+                String::from_utf8_lossy(&doc.get_page_content(*page_id))
+                    .trim()
+                    .to_string()
+            })
             .collect()
     }
 
