@@ -1,4 +1,5 @@
 /target
-/.github/*
-!/.github/workflows/
-!/.github/workflows/**
+
+*.pdf
+*.docx
+/output/

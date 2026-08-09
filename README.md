@@ -1,27 +1,39 @@
-# Multus (Rust CLI)
+# Multus
 
-Multus is a Rust CLI tool for document workflows, designed to run directly in terminal.
+A terminal CLI for PDF and image workflows. Split, merge, compress, encrypt,
+watermark, reorder pages, and convert images, either through subcommands or an
+interactive terminal UI.
 
-## Key Features
+Multus ships as a single self-contained binary. There is nothing to install
+alongside it: no Ghostscript, no Python, no Rust toolchain.
 
-- Split documents by page ranges.
-- Compress documents for smaller file size.
-- Merge multiple documents into one file.
-- Encrypt files with a password.
-- Convert images into PDF.
-- Convert image format to JPG or PNG.
-- Add text watermark to `.pdf` and `.docx`.
-- Reorder pages with custom order.
-- Update the tool using `multus update`.
-- Uninstall the tool using `multus uninstall`.
+## Features
+
+| Command | What it does |
+| --- | --- |
+| `split` | Extract page ranges into separate PDFs |
+| `compress` | Shrink a PDF using one of three quality profiles |
+| `merge` | Combine several PDFs into one, in the order you give them |
+| `encrypt` | Protect a PDF with AES-128 and a password |
+| `images-to-pdf` | Build a PDF from one or more images |
+| `convert-image` | Convert images to JPG or PNG |
+| `watermark` | Stamp diagonal text across a `.pdf` or `.docx` |
+| `reorder` | Rebuild a PDF in a new page order |
+| `update` | Install the latest release |
+| `uninstall` | Remove Multus from this machine |
+
+Password-protected PDFs are rejected with a clear message rather than silently
+producing a damaged file.
 
 ## Install
 
-Source repository:
+The installers download a prebuilt binary from the latest GitHub Release.
 
-`https://github.com/raytrifeno/Multus-CLI.git`
+### Linux and macOS
 
-The installer downloads a prebuilt binary from the latest GitHub Release. End users do not need Rust, Cargo, or build tools.
+```bash
+curl -fsSL https://raw.githubusercontent.com/raytrifeno/Multus-CLI/main/scripts/install.sh | bash
+```
 
 ### Windows (PowerShell)
 
@@ -29,209 +41,210 @@ The installer downloads a prebuilt binary from the latest GitHub Release. End us
 iwr https://raw.githubusercontent.com/raytrifeno/Multus-CLI/main/scripts/install.ps1 -UseBasicParsing | iex
 ```
 
-### macOS / Linux
+The installer picks an install directory that is already on your `PATH` where
+possible, and otherwise adds one for you. If your current shell still resolves
+an older `multus`, run `hash -r` or open a new terminal.
+
+Both scripts accept options:
+
+| Option | Effect |
+| --- | --- |
+| `--dry-run` | Print what would happen without changing anything |
+| `--ui-mode compact` | Keep the interactive screens on a single column |
+
+To pass them through a pipe, hand them to the shell explicitly:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/raytrifeno/Multus-CLI/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/raytrifeno/Multus-CLI/main/scripts/install.sh | bash -s -- --dry-run
 ```
 
-If you just uninstalled or replaced `multus` in the same shell session and Bash still points to an old path, run:
-
-```bash
-hash -r
+```powershell
+& ([scriptblock]::Create((iwr https://raw.githubusercontent.com/raytrifeno/Multus-CLI/main/scripts/install.ps1 -UseBasicParsing))) -DryRun
 ```
 
-Installer behavior:
+Release assets:
 
-- Downloads a prebuilt binary from the latest GitHub Release.
-- Does not require Rust or Cargo on end-user machines.
-- Installs executable command: `multus`.
-
-Supported release assets:
-
-- `multus-windows-x64.zip`
 - `multus-linux-x64.tar.gz`
 - `multus-macos-x64.tar.gz`
 - `multus-macos-arm64.tar.gz`
+- `multus-windows-x64.zip`
+- `SHA256SUMS.txt`
 
 ## Uninstall
-
-### Windows (PowerShell)
-
-```powershell
-iwr https://raw.githubusercontent.com/raytrifeno/Multus-CLI/main/scripts/uninstall.ps1 -UseBasicParsing | iex
-```
-
-### macOS / Linux
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/raytrifeno/Multus-CLI/main/scripts/uninstall.sh | bash
 ```
 
-If the current shell still remembers the old command path after uninstall, run:
-
-```bash
-hash -r
-```
-
-## Build
-
 ```powershell
-cargo build --release
+iwr https://raw.githubusercontent.com/raytrifeno/Multus-CLI/main/scripts/uninstall.ps1 -UseBasicParsing | iex
 ```
 
-## Project Structure
-
-```text
-src/
-  cli.rs            CLI argument and subcommand definitions.
-  main.rs           Application entrypoint and command dispatch.
-  commands/         Thin command handlers, one file per user-facing feature.
-  core/             Reusable document/image logic with no prompt/UI ownership.
-  core/pdf/         PDF operations, one file per PDF feature.
-  ui/               Terminal UI helpers.
-  updater/          Version check, update, and uninstall internals.
-```
-
-## Release Automation
-
-GitHub Actions builds and publishes release binaries on:
-
-- tag push (`v*`)
-- manual workflow dispatch
-
-Release assets published by the workflow:
-
-- `multus-windows-x64.zip`
-- `multus-linux-x64.tar.gz`
-- `multus-macos-x64.tar.gz`
-- `multus-macos-arm64.tar.gz`
-- `SHA256SUMS.txt`
-
-To publish a new version:
-
-```powershell
-# 1. Update version in Cargo.toml, for example 1.0.0
-cargo test --locked
-git add .
-git commit -m "Release v1.0.0"
-git tag v1.0.0
-git push origin main
-git push origin v1.0.0
-```
-
-After the workflow finishes, the install commands above will pull the newest binary release.
+You can also run `multus uninstall`, or `multus uninstall --yes` in scripts.
 
 ## Usage
 
-### Interactive Mode
-
-```powershell
-multus
-```
+Run `multus` with no arguments for the interactive UI, or use a subcommand
+directly. Paths in the examples use forward slashes; Windows paths work too.
 
 ### Split
 
-```powershell
-multus split -i document.pdf -p "1-5,8,10-12" -o .\output\
+```bash
+multus split -i document.pdf -p "1-5,8,10-12" -o output/
 ```
+
+Each comma-separated group becomes its own file. The example above writes three
+PDFs: pages 1 to 5, page 8, and pages 10 to 12.
 
 ### Compress
 
-```powershell
+```bash
 multus compress -i document.pdf -l 2 -o compressed.pdf
 ```
 
-Level:
+| Level | Profile | Image handling |
+| --- | --- | --- |
+| `1` | Light | Downscale above 1600 px, JPEG quality 72 |
+| `2` | Balanced (default) | Downscale above 1200 px, JPEG quality 55 |
+| `3` | Aggressive | Downscale above 800 px, JPEG quality 32 |
 
-- `1` = light
-- `2` = balanced (default)
-- `3` = aggressive
+Every level also re-deflates content and font streams at maximum effort and
+drops unreachable objects. Level 3 additionally removes the accessibility
+structure tree and XMP metadata; text stays selectable either way.
+
+Soft masks are only downscaled, never JPEG encoded, so transparency edges stay
+clean. If compression would make the file bigger, the original is copied
+through unchanged and the output says so.
 
 ### Merge
 
-```powershell
-multus merge -i file1.pdf file2.pdf file3.pdf -o merged.pdf
+```bash
+multus merge -i chapter1.pdf chapter2.pdf appendix.pdf -o book.pdf
 ```
+
+Files are merged in the order you list them. In the interactive UI, the order
+you arrange in the queue is the order used.
 
 ### Encrypt
 
-```powershell
+```bash
 multus encrypt -i document.pdf -p "mypassword" -o encrypted.pdf
 ```
 
-### Convert Images to PDF
+Add `--owner-password` to set a separate owner password. Printing and copying
+stay allowed; modification and annotation do not.
 
-```powershell
-multus images-to-pdf -i img1.png img2.jpg -o output.pdf
+### Images to PDF
+
+```bash
+multus images-to-pdf -i photo1.jpg photo2.png -o album.pdf
 ```
 
-Alias:
+Alias: `img2pdf`. One image per page, sized at 72 dpi and scaled down so a page
+never exceeds A4. Transparent images are composited onto white.
 
-```powershell
-multus img2pdf -i img1.png img2.jpg -o output.pdf
+### Convert image format
+
+```bash
+multus convert-image -i logo.png diagram.bmp -f jpg -o converted/
 ```
 
-### Convert Image Format
-
-```powershell
-multus convert-image -i img1.png img2.bmp -f jpg -o .\converted\
-```
-
-Alias:
-
-```powershell
-multus imgconvert -i img1.png -f png -o output.png
-```
+Aliases: `imgconvert`, `imgext`. Accepts png, jpg, jpeg, bmp, gif, tif and
+tiff; writes jpg or png. Converting to JPG composites transparency onto white,
+because JPEG has no alpha channel. With several inputs, `-o` must be a
+directory.
 
 ### Watermark
 
-```powershell
+```bash
 multus watermark -i document.pdf -t "CONFIDENTIAL" -o watermarked.pdf
 ```
 
-Also supports `.docx` input.
+The text is centred, rotated along the page diagonal, scaled to fit, and drawn
+semi-transparent so the content underneath stays readable. For `.docx` input,
+Multus writes a real Word watermark shape into the page header and keeps any
+header content that was already there.
 
-### Reorder Pages
+### Reorder
 
-```powershell
+```bash
 multus reorder -i document.pdf -p "10,1-9" -o reordered.pdf
 ```
 
-Alias:
-
-```powershell
-multus eorder -i document.pdf -p "10,1-9" -o reordered.pdf
-```
+Alias: `eorder`. Pages you do not mention are appended in their original order.
 
 ### Update
 
-```powershell
+```bash
 multus update
 ```
 
-Multus checks the remote version while you use normal commands. If a newer version is available, it prints a notice with this update command.
+Multus checks for a newer release while you run normal commands and prints a
+notice when one is available.
 
-### Uninstall
+## Page selection format
 
-```powershell
-multus uninstall
+Comma-separated pages and ranges, one-based:
+
+```text
+1-5,8,10-12
 ```
 
-For non-interactive scripts:
+`split` treats each group as a separate output file. `reorder` uses the order
+you write, so `10,1-9` moves page 10 to the front.
 
-```powershell
-multus uninstall --yes
-```
+## Environment variables
 
-## Page Selection Format
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `MULTUS_TUI_ICONS` | `plain` | Set to `nerd` for Nerd Font glyphs |
+| `MULTUS_TUI_MOUSE` | on | Set to `0` to disable mouse input |
+| `MULTUS_TUI_COMPACT` | off | Set to `1` to force a single-column layout |
+| `MULTUS_NO_ALT_SCREEN` | off | Set to `1` to draw inline instead of on the alternate screen |
+| `NO_COLOR` | unset | Respected by the install and uninstall scripts |
 
-Use:
+## Build from source
 
-`1-5,8,10-12`
+Requires [Rust](https://rustup.rs/) 1.85 or newer (edition 2024). No system
+libraries are needed.
 
-## Tests
-
-```powershell
+```bash
+git clone https://github.com/raytrifeno/Multus-CLI.git
+cd Multus-CLI
+cargo build --release
 cargo test
 ```
+
+## Project structure
+
+```text
+src/
+  cli.rs         Argument and subcommand definitions
+  main.rs        Entrypoint and command dispatch
+  commands/      Thin handlers, one file per user-facing feature
+  core/          Reusable document and image logic, no UI ownership
+  core/pdf/      PDF operations, one file per feature
+  ui/            Terminal UI helpers
+  updater/       Version check, update, and uninstall internals
+```
+
+## Releasing
+
+Tag pushes matching `v*` trigger the release workflow, which tests, builds all
+four targets, generates checksums, and publishes a GitHub Release.
+
+```bash
+# bump version in Cargo.toml first
+cargo test --locked
+git commit -am "Release v1.0.0"
+git tag v1.0.0
+git push origin main --tags
+```
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+[MIT](LICENSE)

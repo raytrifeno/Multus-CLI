@@ -15,9 +15,8 @@ pub(crate) fn flatten_onto_white(image: &DynamicImage) -> RgbImage {
     let mut flattened = RgbImage::new(source.width(), source.height());
     for (target, pixel) in flattened.pixels_mut().zip(source.pixels()) {
         let alpha = u32::from(pixel[3]);
-        let blend = |channel: u8| {
-            ((u32::from(channel) * alpha + 255 * (255 - alpha)) / 255).min(255) as u8
-        };
+        let blend =
+            |channel: u8| ((u32::from(channel) * alpha + 255 * (255 - alpha)) / 255).min(255) as u8;
         *target = image::Rgb([blend(pixel[0]), blend(pixel[1]), blend(pixel[2])]);
     }
     flattened

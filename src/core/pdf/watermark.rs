@@ -114,7 +114,10 @@ fn page_dimensions(doc: &Document, page_id: ObjectId) -> (f32, f32) {
             }
             break;
         }
-        node = dictionary.get(b"Parent").and_then(Object::as_reference).ok();
+        node = dictionary
+            .get(b"Parent")
+            .and_then(Object::as_reference)
+            .ok();
     }
 
     DEFAULT_SIZE
@@ -297,13 +300,14 @@ fn append_paragraph_to_header(header_xml: &mut String, paragraph: &str) -> Resul
                 "Invalid header part: malformed <w:hdr> root.",
             ));
         };
-        header_xml.insert_str(start + end_rel, &format!(r#" xmlns:{prefix}="{namespace}""#));
+        header_xml.insert_str(
+            start + end_rel,
+            &format!(r#" xmlns:{prefix}="{namespace}""#),
+        );
     }
 
     let Some(pos) = header_xml.rfind("</w:hdr>") else {
-        return Err(PdfToolError::new(
-            "Invalid header part: missing </w:hdr>.",
-        ));
+        return Err(PdfToolError::new("Invalid header part: missing </w:hdr>."));
     };
     header_xml.insert_str(pos, paragraph);
     Ok(())
